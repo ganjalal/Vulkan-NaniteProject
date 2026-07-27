@@ -1,0 +1,21 @@
+# CMake / MSBuild output
+build/
+out/
+Debug/
+Release/
+
+# vcpkg manifest-mode install tree — regenerated from vcpkg.json
+vcpkg_installed/
+
+# Visual Studio
+.vs/
+*.user
+*.suo
+CMakeSettings.json
+
+# Compiled shaders (dxc regenerates these)
+*.spv
+
+# OS junk
+Thumbs.db
+desktop.ini
