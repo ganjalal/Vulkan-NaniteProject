@@ -7,23 +7,23 @@
 // function takes the context rather than owning one, so nothing here has a
 // lifetime of its own — the caller decides what lives where.
 //
-// All allocation now goes through VMA. findMemoryType is gone: choosing a
-// memory type from the heap list was the single most error-prone piece of
-// hand-rolled code in the project, and it's exactly what VMA exists to do.
+// All allocation goes through VMA. findMemoryType is gone: choosing a memory
+// type from the heap list was the most error-prone code in the project, and
+// it's exactly what VMA exists to do.
 // ---------------------------------------------------------------
 
 #include "vk_context.h"
 
 // How the CPU intends to touch a buffer. VMA works out the actual heap.
 enum class MemoryUsage {
-    GpuOnly,     // device-local, unreachable from the CPU. Vertex/index data.
-    CpuToGpu     // host-visible and persistently mapped. Staging, uniforms.
+    GpuOnly,     // device-local, unreachable from the CPU. Geometry, SSBOs.
+    CpuToGpu,    // host-visible, write-only, persistently mapped. Uniforms.
+    GpuToCpu     // host-visible, readable. Readback of GPU-written counters.
 };
 
 // VkBuffer + its allocation, always created and destroyed together.
-// `mapped` is non-null for CpuToGpu allocations — VMA maps them once at
-// creation and hands back the pointer, so there is no vkMapMemory call and
-// no separate parallel array of mapped pointers to keep in sync.
+// `mapped` is non-null for host-visible allocations — VMA maps them once at
+// creation and hands back the pointer, so there is no vkMapMemory call.
 struct Buffer {
     VkBuffer      buffer = VK_NULL_HANDLE;
     VmaAllocation allocation = VK_NULL_HANDLE;
@@ -59,7 +59,7 @@ void createBuffer(const VulkanContext& ctx,
 
 void copyBuffer(const VulkanContext& ctx, VkBuffer src, VkBuffer dst, VkDeviceSize size);
 
-// Staging upload. Vertex and index buffers differ only in usage flags.
+// Staging upload for anything the GPU reads but the CPU writes once.
 void createDeviceLocalBuffer(const VulkanContext& ctx,
     const void* srcData,
     VkDeviceSize size,
@@ -102,7 +102,5 @@ void generateMipmaps(const VulkanContext& ctx,
 
 // ---- textures ----
 
-// Loads `path` if it exists, otherwise generates a checkerboard so a missing
-// asset never blocks the build.
 void createTexture(const VulkanContext& ctx, const std::string& path, Texture& out);
 void destroyTexture(const VulkanContext& ctx, Texture& tex);

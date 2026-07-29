@@ -66,17 +66,22 @@ static void createDepthResources(const VulkanContext& ctx, Swapchain& sc) {
     VkFormat depthFormat = findDepthFormat(ctx);
 
     // mipLevels = 1: a depth attachment is written by the rasterizer, never
-    // sampled with derivatives, so a chain would be meaningless.
+    // sampled with derivatives, so a chain would be meaningless. The depth
+    // pyramid IS a mip chain built from this buffer, but it lives in a
+    // separate image — see depth_pyramid.h for why it has to.
     //
-    // That changes at the occlusion-culling layer, where the depth pyramid is
-    // literally a mip chain built from this buffer — but it'll be a separate
-    // image, since a depth attachment and a sampled pyramid want different
-    // formats and usage flags.
+    // SAMPLED_BIT is new, and it is the whole reason occlusion culling is
+    // possible: without it, the compute shader that builds the pyramid cannot
+    // read this image at all. Usage flags are a promise made at CREATION
+    // time, and there is no way to add one later — which is why forgetting a
+    // usage flag in Vulkan shows up as a validation error at descriptor-write
+    // time, a long way from the line that caused it.
     createImage(ctx, sc.extent.width, sc.extent.height,
         1,
         depthFormat,
         VK_IMAGE_TILING_OPTIMAL,
-        VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+        VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+        VK_IMAGE_USAGE_SAMPLED_BIT,
         sc.depthImage, sc.depthAllocation);
 
     // DEPTH aspect, not COLOR — this is what makes it a depth view.

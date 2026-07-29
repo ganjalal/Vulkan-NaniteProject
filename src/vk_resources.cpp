@@ -1,12 +1,12 @@
 #include "vk_resources.h"
 
 // Header-only. Exactly one translation unit must define the implementation
-// macro before including it; everywhere else you'd include it plain.
+// macro before including it.
 #define STB_IMAGE_IMPLEMENTATION
 #include <stb_image.h>
 
 #include <algorithm>
-#include <cmath>        // std::floor, std::log2 for the mip count
+#include <cmath>
 #include <iostream>
 
 // ---------------------------------------------------------------
@@ -82,15 +82,24 @@ void createBuffer(const VulkanContext& ctx,
             VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT |
             VMA_ALLOCATION_CREATE_MAPPED_BIT;
     }
+    else if (memUsage == MemoryUsage::GpuToCpu) {
+        // RANDOM means "the CPU will actually read this", which forces a
+        // cached, non-write-combined heap. Used for the draw counter we copy
+        // back each frame — reading write-combined memory can be 100x slower
+        // than cached, and the symptom is a mysterious per-frame stall.
+        allocInfo.flags =
+            VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT |
+            VMA_ALLOCATION_CREATE_MAPPED_BIT;
+    }
 
     VmaAllocationInfo allocationInfo{};
     VK_CHECK(vmaCreateBuffer(ctx.allocator, &bufferInfo, &allocInfo,
         &out.buffer, &out.allocation, &allocationInfo));
 
-    // MAPPED_BIT means VMA mapped it once at creation and will keep it mapped
-    // for the allocation's lifetime. No vkMapMemory, no vkUnmapMemory, and no
-    // risk of mapping the same VkDeviceMemory block twice — which is illegal
-    // and which sub-allocation would otherwise make easy to do by accident.
+    // MAPPED_BIT means VMA mapped it once at creation and keeps it mapped for
+    // the allocation's lifetime. No vkMapMemory, and no risk of mapping the
+    // same VkDeviceMemory block twice — which is illegal, and which
+    // sub-allocation would otherwise make easy to do by accident.
     out.mapped = allocationInfo.pMappedData;
     out.size = size;
 }
@@ -165,20 +174,12 @@ void createImage(const VulkanContext& ctx,
 
     imageInfo.arrayLayers = 1;
     imageInfo.format = format;
-
-    // OPTIMAL = driver-defined swizzled layout. Faster, CPU-opaque.
-    imageInfo.tiling = tiling;
-
-    // Nothing to preserve — depth is cleared every frame, and the texture
-    // gets its contents from a copy, not from whatever was here before.
+    imageInfo.tiling = tiling;   // OPTIMAL = driver-defined swizzled layout
     imageInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-
     imageInfo.usage = usage;
     imageInfo.samples = VK_SAMPLE_COUNT_1_BIT;
     imageInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 
-    // Images are always device-local here — nothing in this renderer reads
-    // image memory from the CPU.
     VmaAllocationCreateInfo allocInfo{};
     allocInfo.usage = VMA_MEMORY_USAGE_AUTO;
 
@@ -228,8 +229,8 @@ VkImageView createImageView(const VulkanContext& ctx,
     return view;
 }
 
-// A VkImage is not one thing with one layout. It's a grid of SUBRESOURCES,
-// one per (mip level x array layer), and each has its own layout.
+// A VkImage is a grid of SUBRESOURCES, one per (mip level x array layer),
+// each with its own layout.
 //
 // vkCmdPipelineBarrier does three things at once:
 //   1. execution dependency — srcStage finishes before dstStage begins
@@ -238,8 +239,7 @@ VkImageView createImageView(const VulkanContext& ctx,
 //   3. layout transition    — oldLayout -> newLayout, on the selected
 //                             subresources only
 //
-// src* describes the PAST (what already happened, that we wait on).
-// dst* describes the FUTURE (what's coming, that must see it).
+// src* describes the PAST, dst* describes the FUTURE.
 void transitionImageLayout(const VulkanContext& ctx,
     VkImage image,
     VkFormat format,
@@ -254,8 +254,8 @@ void transitionImageLayout(const VulkanContext& ctx,
     barrier.oldLayout = oldLayout;
     barrier.newLayout = newLayout;
 
-    // Not transferring ownership between queue families. IGNORED, not 0 —
-    // 0 is a real family index and would mean an actual ownership transfer.
+    // IGNORED, not 0 — 0 is a real family index and would mean an actual
+    // queue-family ownership transfer.
     barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 
@@ -272,13 +272,12 @@ void transitionImageLayout(const VulkanContext& ctx,
     if (oldLayout == VK_IMAGE_LAYOUT_UNDEFINED &&
         newLayout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL)
     {
-        // Nothing has ever touched this image, so there is nothing to wait
-        // on and nothing to make visible. srcAccessMask = 0 is correct here,
-        // not lazy.
+        // Nothing has ever touched this image, so there is nothing to wait on
+        // and nothing to make visible. srcAccessMask = 0 is correct, not lazy.
         barrier.srcAccessMask = 0;
         barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
 
-        srcStage = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;   // earliest possible point
+        srcStage = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
         dstStage = VK_PIPELINE_STAGE_TRANSFER_BIT;
     }
     else if (oldLayout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL &&
@@ -286,7 +285,7 @@ void transitionImageLayout(const VulkanContext& ctx,
     {
         // The copy wrote through the transfer stage; the fragment shader is
         // about to read it. Finishing the write is not enough — it may sit in
-        // a cache the sampler doesn't read from, hence the memory dependency.
+        // a cache the sampler doesn't read from.
         barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
         barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
 
@@ -299,7 +298,7 @@ void transitionImageLayout(const VulkanContext& ctx,
 
     vkCmdPipelineBarrier(cmd,
         srcStage, dstStage,
-        0,             // dependency flags (BY_REGION becomes useful later)
+        0,             // dependency flags
         0, nullptr,    // global memory barriers
         0, nullptr,    // buffer memory barriers
         1, &barrier);  // image memory barriers
@@ -307,13 +306,10 @@ void transitionImageLayout(const VulkanContext& ctx,
     endSingleTimeCommands(ctx, cmd);
 }
 
-// You cannot memcpy into a VkImage. OPTIMAL tiling means the driver stores
-// texels in a vendor-specific swizzled order so that a 2D neighbourhood sits
-// close together in memory — which is what makes sampling fast. Only the GPU
-// knows that order, so the CPU writes a flat buffer and the GPU does the
-// swizzling as part of this copy.
-//
-// This writes mip level 0 only. Levels 1+ come from generateMipmaps.
+// You cannot memcpy into a VkImage. OPTIMAL tiling stores texels in a
+// vendor-specific swizzled order so that a 2D neighbourhood sits close
+// together in memory. Only the GPU knows that order, so the CPU writes a flat
+// buffer and the GPU swizzles as part of this copy.
 void copyBufferToImage(const VulkanContext& ctx,
     VkBuffer buffer, VkImage image,
     uint32_t width, uint32_t height)
@@ -323,8 +319,7 @@ void copyBufferToImage(const VulkanContext& ctx,
     VkBufferImageCopy region{};
     region.bufferOffset = 0;
 
-    // 0 means "tightly packed": rows are exactly `width` texels with no
-    // padding. Non-zero would describe a source that has row padding.
+    // 0 means "tightly packed": rows are exactly `width` texels, no padding.
     region.bufferRowLength = 0;
     region.bufferImageHeight = 0;
 
@@ -337,7 +332,6 @@ void copyBufferToImage(const VulkanContext& ctx,
     region.imageExtent = { width, height, 1 };
 
     // The layout argument is a promise about the image's CURRENT layout.
-    // Lie here and validation catches it immediately.
     vkCmdCopyBufferToImage(cmd, buffer, image,
         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
         1, &region);
@@ -346,21 +340,17 @@ void copyBufferToImage(const VulkanContext& ctx,
 }
 
 // Build the mip chain on the GPU by repeatedly half-scaling with a blit.
-// Level 0 already holds the uploaded pixels; every other level is produced
-// from the one above it.
 //
-// The state machine per level:
-//     TRANSFER_DST (written)  ->  TRANSFER_SRC (read to make the next)
-//                             ->  SHADER_READ_ONLY (retired)
-// except the last level, which is never a source, so it goes straight from
+// Per level:  TRANSFER_DST (written) -> TRANSFER_SRC (read to make the next)
+//                                    -> SHADER_READ_ONLY (retired)
+// except the last, which is never a source and goes straight from
 // TRANSFER_DST to SHADER_READ_ONLY after the loop.
 void generateMipmaps(const VulkanContext& ctx,
     VkImage image, VkFormat imageFormat,
     int32_t texWidth, int32_t texHeight, uint32_t mipLevels)
 {
-    // vkCmdBlitImage needs the format to support linear filtering, and this
-    // is a DEVICE CAPABILITY, not a usage error — validation will not catch
-    // it for you.
+    // Linear blit support is a DEVICE CAPABILITY, not a usage error —
+    // validation will not catch it for you.
     VkFormatProperties formatProperties;
     vkGetPhysicalDeviceFormatProperties(ctx.physicalDevice, imageFormat, &formatProperties);
 
@@ -371,8 +361,6 @@ void generateMipmaps(const VulkanContext& ctx,
 
     VkCommandBuffer cmd = beginSingleTimeCommands(ctx);
 
-    // One barrier struct, reused. Only the fields that change get rewritten
-    // each iteration — everything set here stays fixed.
     VkImageMemoryBarrier barrier{};
     barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
     barrier.image = image;
@@ -387,7 +375,6 @@ void generateMipmaps(const VulkanContext& ctx,
     int32_t mipHeight = texHeight;
 
     for (uint32_t i = 1; i < mipLevels; i++) {
-        // ---- level i-1: TRANSFER_DST -> TRANSFER_SRC ----
         barrier.subresourceRange.baseMipLevel = i - 1;
         barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
         barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
@@ -398,9 +385,7 @@ void generateMipmaps(const VulkanContext& ctx,
             VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
             0, 0, nullptr, 0, nullptr, 1, &barrier);
 
-        // ---- blit level i-1 down into level i ----
         VkImageBlit blit{};
-
         blit.srcOffsets[0] = { 0, 0, 0 };
         blit.srcOffsets[1] = { mipWidth, mipHeight, 1 };
         blit.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
@@ -408,7 +393,7 @@ void generateMipmaps(const VulkanContext& ctx,
         blit.srcSubresource.baseArrayLayer = 0;
         blit.srcSubresource.layerCount = 1;
 
-        // Half size, but clamped at 1 — a 256x64 texture must not produce a
+        // Half size, clamped at 1 — a 256x64 texture must not produce a
         // zero-height mip.
         blit.dstOffsets[0] = { 0, 0, 0 };
         blit.dstOffsets[1] = { mipWidth  > 1 ? mipWidth / 2 : 1,
@@ -419,16 +404,14 @@ void generateMipmaps(const VulkanContext& ctx,
         blit.dstSubresource.baseArrayLayer = 0;
         blit.dstSubresource.layerCount = 1;
 
-        // Same image as both source and destination. Legal because the two
-        // subresources don't overlap, and the barrier above ordered the
-        // write to i-1 before this read of it.
+        // Same image as source and destination. Legal because the two
+        // subresources don't overlap and the barrier ordered them.
         vkCmdBlitImage(cmd,
             image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
             image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
             1, &blit,
             VK_FILTER_LINEAR);
 
-        // ---- level i-1: TRANSFER_SRC -> SHADER_READ_ONLY ----
         barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
         barrier.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         barrier.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
@@ -442,9 +425,8 @@ void generateMipmaps(const VulkanContext& ctx,
         if (mipHeight > 1) mipHeight /= 2;
     }
 
-    // ---- last level: TRANSFER_DST -> SHADER_READ_ONLY ----
-    // The loop retires level i-1 on each pass, so the final level was never
-    // touched by it — it's still sitting in TRANSFER_DST from its blit.
+    // The loop retires level i-1 each pass, so the final level was never
+    // touched by it — still in TRANSFER_DST from its blit.
     barrier.subresourceRange.baseMipLevel = mipLevels - 1;
     barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
     barrier.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
@@ -462,7 +444,6 @@ void generateMipmaps(const VulkanContext& ctx,
 // Textures
 // ---------------------------------------------------------------
 
-// Fallback so a missing PNG doesn't block the build.
 static std::vector<uint8_t> generateCheckerboard(int size, int cell) {
     std::vector<uint8_t> pixels((size_t)size * size * 4);
 
@@ -487,7 +468,7 @@ static void createTextureSampler(const VulkanContext& ctx, Texture& tex) {
     vkGetPhysicalDeviceProperties(ctx.physicalDevice, &props);
 
     // Note what is NOT in here: any reference to an image. A sampler is pure
-    // filtering rules, and one sampler can serve thousands of textures. That
+    // filtering rules, and one can serve thousands of textures. That
     // separation is what makes bindless rendering possible later.
     VkSamplerCreateInfo samplerInfo{};
     samplerInfo.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
@@ -499,8 +480,6 @@ static void createTextureSampler(const VulkanContext& ctx, Texture& tex) {
     samplerInfo.addressModeV = VK_SAMPLER_ADDRESS_MODE_REPEAT;
     samplerInfo.addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT;
 
-    // Only does anything because a mip chain exists — anisotropic filtering
-    // works by sampling at a finer level along the compressed axis.
     samplerInfo.anisotropyEnable = VK_TRUE;
     samplerInfo.maxAnisotropy = props.limits.maxSamplerAnisotropy;
 
@@ -512,7 +491,7 @@ static void createTextureSampler(const VulkanContext& ctx, Texture& tex) {
     samplerInfo.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;   // trilinear
     samplerInfo.mipLodBias = 0.0f;
     samplerInfo.minLod = 0.0f;
-    samplerInfo.maxLod = VK_LOD_CLAMP_NONE;   // no upper limit
+    samplerInfo.maxLod = VK_LOD_CLAMP_NONE;
 
     VK_CHECK(vkCreateSampler(ctx.device, &samplerInfo, nullptr, &tex.sampler));
 }
@@ -520,8 +499,6 @@ static void createTextureSampler(const VulkanContext& ctx, Texture& tex) {
 void createTexture(const VulkanContext& ctx, const std::string& path, Texture& out) {
     int texWidth = 0, texHeight = 0, texChannels = 0;
 
-    // STBI_rgb_alpha forces 4 channels out regardless of what's in the file,
-    // so the Vulkan format stays fixed at R8G8B8A8.
     stbi_uc* pixels = stbi_load(path.c_str(), &texWidth, &texHeight,
         &texChannels, STBI_rgb_alpha);
 
@@ -542,7 +519,6 @@ void createTexture(const VulkanContext& ctx, const std::string& path, Texture& o
         srcPixels = fallback.data();
     }
 
-    // How many times can the LARGER dimension be halved before hitting 1?
     out.mipLevels = (uint32_t)std::floor(
         std::log2(std::max(texWidth, texHeight))) + 1;
 
@@ -555,10 +531,9 @@ void createTexture(const VulkanContext& ctx, const std::string& path, Texture& o
 
     if (pixels) stbi_image_free(pixels);
 
-    // R8G8B8A8_SRGB rather than _UNORM: the sampler hardware converts
-    // sRGB -> linear on every read, for free, and the sRGB swapchain converts
-    // back on write. TRANSFER_SRC is required because generateMipmaps reads
-    // each level to produce the next.
+    // R8G8B8A8_SRGB: the sampler converts sRGB -> linear on read, for free,
+    // and the sRGB swapchain converts back on write. TRANSFER_SRC is required
+    // because generateMipmaps reads each level to produce the next.
     createImage(ctx, (uint32_t)texWidth, (uint32_t)texHeight,
         out.mipLevels,
         VK_FORMAT_R8G8B8A8_SRGB,
@@ -568,8 +543,6 @@ void createTexture(const VulkanContext& ctx, const std::string& path, Texture& o
         VK_IMAGE_USAGE_SAMPLED_BIT,
         out.image, out.allocation);
 
-    // Move ALL levels to TRANSFER_DST. Level 0 receives the buffer copy;
-    // levels 1+ receive blits.
     transitionImageLayout(ctx, out.image, VK_FORMAT_R8G8B8A8_SRGB,
         VK_IMAGE_LAYOUT_UNDEFINED,
         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
@@ -578,7 +551,6 @@ void createTexture(const VulkanContext& ctx, const std::string& path, Texture& o
     copyBufferToImage(ctx, staging.buffer, out.image,
         (uint32_t)texWidth, (uint32_t)texHeight);
 
-    // generateMipmaps ends with every level in SHADER_READ_ONLY_OPTIMAL.
     generateMipmaps(ctx, out.image, VK_FORMAT_R8G8B8A8_SRGB,
         texWidth, texHeight, out.mipLevels);
 
@@ -594,8 +566,6 @@ void createTexture(const VulkanContext& ctx, const std::string& path, Texture& o
 }
 
 void destroyTexture(const VulkanContext& ctx, Texture& tex) {
-    // Sampler and view are plain Vulkan objects; the image and its memory go
-    // together through VMA.
     if (tex.sampler) vkDestroySampler(ctx.device, tex.sampler, nullptr);
     if (tex.view)    vkDestroyImageView(ctx.device, tex.view, nullptr);
     if (tex.image)   vmaDestroyImage(ctx.allocator, tex.image, tex.allocation);

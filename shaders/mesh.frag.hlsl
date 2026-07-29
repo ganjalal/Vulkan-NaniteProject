@@ -1,49 +1,48 @@
+// ---------------------------------------------------------------
 // mesh.frag.hlsl
-// dxc -spirv -T ps_6_0 -E main -fspv-target-env=vulkan1.3 mesh.frag.hlsl -Fo mesh.frag.spv
+//
+// Unchanged in spirit from the vertex-pipeline version — a fragment shader
+// neither knows nor cares whether its inputs came from a vertex shader or a
+// mesh shader. The interpolants arrive the same way.
+//
+// The one addition is the meshlet tint, so you can SEE the clustering.
+// ---------------------------------------------------------------
 
-struct PSInput
+[[vk::binding(1, 0)]] Texture2D    baseColour : register(t1);
+[[vk::binding(1, 0)]] SamplerState baseSampler : register(s1);
+
+// Must match MeshPush in mesh.mesh.hlsl exactly — one range, two stages.
+struct MeshPush
 {
-    [[vk::location(0)]] float3 worldNormal : NORMAL;
-    [[vk::location(1)]] float2 uv          : TEXCOORD0;
+    uint entryBase;      // unused here
+    uint showMeshlets;   // 1 = flat meshlet colours instead of shading
+};
+[[vk::push_constant]] MeshPush pc;
+
+struct VertexOut
+{
+    float4 position     : SV_Position;
+    float3 normal       : NORMAL0;
+    float2 texCoord     : TEXCOORD0;
+    float3 meshletColor : COLOR0;
 };
 
-// HLSL keeps textures and samplers as separate objects (the D3D10+ model).
-// Vulkan's VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER bundles them into one
-// descriptor. [[vk::combinedImageSampler]] tells dxc to emit exactly that:
-// both declarations must carry the SAME [[vk::binding]], and dxc fuses them
-// into a single OpTypeSampledImage at that binding.
-[[vk::combinedImageSampler]] [[vk::binding(1, 0)]]
-Texture2D<float4> albedoTexture;
-
-[[vk::combinedImageSampler]] [[vk::binding(1, 0)]]
-SamplerState albedoSampler;
-
-float4 main(PSInput input) : SV_Target0
+float4 main(VertexOut input) : SV_Target
 {
-    // Interpolation across the triangle shortens the normal, so it has to be
-    // renormalised per pixel. Skip this and flat faces still look fine while
-    // curved surfaces darken toward their middles.
-    float3 N = normalize(input.worldNormal);
+    if (pc.showMeshlets != 0)
+    {
+        return float4(input.meshletColor, 1.0);
+    }
 
-    // Two hardcoded directional lights: a warm key from above-right and a
-    // cool fill from below-left. Enough to read shape and depth without a
-    // lighting system. Y is up.
-    const float3 keyDir   = normalize(float3( 0.5,  0.9,  0.35));
-    const float3 fillDir  = normalize(float3(-0.4, -0.3, -0.6));
-    const float3 keyColor  = float3(1.00, 0.96, 0.88);
-    const float3 fillColor = float3(0.28, 0.34, 0.48);
+    float3 n = normalize(input.normal);
 
-    float key  = saturate(dot(N, keyDir));
-    float fill = saturate(dot(N, fillDir));
+    // A fixed key light plus a little ambient. Deliberately plain: this
+    // project is about what gets submitted, not about what it looks like.
+    float3 lightDir = normalize(float3(0.4, 0.8, 0.35));
+    float  ndotl = saturate(dot(n, lightDir));
 
-    // Ambient stops back faces reading as pure black.
-    float3 lighting = keyColor * key + fillColor * fill + float3(0.10, 0.11, 0.14);
+    float3 albedo = baseColour.Sample(baseSampler, input.texCoord).rgb;
+    float3 lit = albedo * (0.25 + 0.75 * ndotl);
 
-    // The texture is R8G8B8A8_SRGB, so the sampler has ALREADY converted it
-    // to linear on read. Lighting maths is therefore done in linear space,
-    // and the sRGB swapchain converts back on write. Getting this chain right
-    // is why the format choice matters more than it looks.
-    float4 texel = albedoTexture.Sample(albedoSampler, input.uv);
-
-    return float4(texel.rgb * lighting, texel.a);
+    return float4(lit, 1.0);
 }

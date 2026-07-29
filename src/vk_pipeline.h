@@ -17,12 +17,28 @@
 #include "vk_swapchain.h"
 
 struct RenderPipeline {
-    VkRenderPass          renderPass = VK_NULL_HANDLE;
+    // The EARLY pass: clears colour and depth, draws last frame's visible
+    // set.
+    VkRenderPass renderPass = VK_NULL_HANDLE;
+
+    // The LATE pass: loads both attachments instead of clearing, draws
+    // whatever the occlusion test newly admitted, and hands the image to the
+    // presentation engine.
+    //
+    // Two render passes, ONE pipeline and ONE set of framebuffers. Render
+    // pass COMPATIBILITY is defined by attachment formats and sample counts;
+    // load and store ops are explicitly excluded from it. So a pipeline
+    // built against the early pass is valid in the late pass, and a
+    // framebuffer created for one works with the other. This is the payoff
+    // for render passes being verbose up front.
+    VkRenderPass lateRenderPass = VK_NULL_HANDLE;
+
     VkDescriptorSetLayout descriptorSetLayout = VK_NULL_HANDLE;
     VkPipelineLayout      pipelineLayout = VK_NULL_HANDLE;
     VkPipeline            pipeline = VK_NULL_HANDLE;
 };
 
+// Creates BOTH render passes.
 void createRenderPass(const VulkanContext& ctx, const Swapchain& sc, RenderPipeline& rp);
 void createDescriptorSetLayout(const VulkanContext& ctx, RenderPipeline& rp);
 void createGraphicsPipeline(const VulkanContext& ctx, RenderPipeline& rp);

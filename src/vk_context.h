@@ -35,6 +35,20 @@ struct VulkanContext {
     // you clear of the ~4096 allocation limit once objects are per-mesh
     // rather than per-scene.
     VmaAllocator allocator = VK_NULL_HANDLE;
+
+    // GPU timestamp calibration, queried once from the device.
+    //
+    // timestampPeriod is NANOSECONDS PER TICK. A raw timestamp difference is
+    // in device-specific ticks and means nothing on its own; multiplying by
+    // this is what turns it into time. It differs between vendors and even
+    // between GPUs from one vendor, which is why it cannot be a constant.
+    float timestampPeriod = 0.0f;
+
+    // How many bits of a timestamp are meaningful. The spec allows as few as
+    // 36, and the unused high bits are UNDEFINED — not zero. Reading them as
+    // part of the value gives garbage differences that look like enormous
+    // random pass times.
+    uint32_t timestampValidBits = 0;
 };
 
 void createContext(VulkanContext& ctx, GLFWwindow* window);

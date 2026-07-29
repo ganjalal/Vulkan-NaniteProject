@@ -25,6 +25,11 @@ find_package(volk CONFIG REQUIRED)
 # VMA is header-only too, but ships a proper CMake target.
 find_package(VulkanMemoryAllocator CONFIG REQUIRED)
 
+# NEW for Layer 3. meshoptimizer splits the geometry into meshlets and
+# computes each cluster's bounding sphere and normal cone. It is also where
+# Layer 4 lives: clusterlod.h in v1.0 builds the whole LOD DAG.
+find_package(meshoptimizer CONFIG REQUIRED)
+
 # ---------------------------------------------------------------
 # Shader compilation: HLSL -> SPIR-V via dxc
 # ---------------------------------------------------------------
@@ -42,9 +47,17 @@ file(MAKE_DIRECTORY ${SHADER_BINARY_DIR})
 
 set(SPV_FILES "")
 
+# Anything #included by a shader. Listed explicitly and added to every
+# shader's DEPENDS, so editing a shared header actually triggers a rebuild —
+# dxc does not report its includes to CMake, and without this a change to
+# cull_common.hlsli silently compiles nothing.
+set(SHADER_INCLUDES
+    ${SHADER_SOURCE_DIR}/cull_common.hlsli
+)
+
 # compile_hlsl(<file in shaders/> <dxc profile>)
 function(compile_hlsl SRC PROFILE)
-    get_filename_component(BASE ${SRC} NAME_WLE)          # mesh.vert.hlsl -> mesh.vert
+    get_filename_component(BASE ${SRC} NAME_WLE)          # mesh.mesh.hlsl -> mesh.mesh
     set(OUT ${SHADER_BINARY_DIR}/${BASE}.spv)
 
     add_custom_command(
@@ -54,9 +67,10 @@ function(compile_hlsl SRC PROFILE)
                 -T ${PROFILE}
                 -E main
                 -fspv-target-env=vulkan1.3
+                -I ${SHADER_SOURCE_DIR}
                 ${SHADER_SOURCE_DIR}/${SRC}
                 -Fo ${OUT}
-        DEPENDS ${SHADER_SOURCE_DIR}/${SRC}
+        DEPENDS ${SHADER_SOURCE_DIR}/${SRC} ${SHADER_INCLUDES}
         COMMENT "dxc: ${SRC} -> ${BASE}.spv"
         VERBATIM
     )
@@ -64,8 +78,19 @@ function(compile_hlsl SRC PROFILE)
     set(SPV_FILES ${SPV_FILES} ${OUT} PARENT_SCOPE)
 endfunction()
 
-compile_hlsl(mesh.vert.hlsl vs_6_0)
-compile_hlsl(mesh.frag.hlsl ps_6_0)
+# Shader Model 6.5 is the minimum for mesh shaders. The compute and pixel
+# shaders stay on 6_0 — raising them would work but would quietly drop
+# support for hardware that can still run everything else here.
+compile_hlsl(mesh.mesh.hlsl        ms_6_5)
+compile_hlsl(mesh.frag.hlsl        ps_6_0)
+compile_hlsl(cull.comp.hlsl        cs_6_0)
+compile_hlsl(meshlet_cull.comp.hlsl cs_6_0)
+compile_hlsl(hzb.comp.hlsl         cs_6_0)
+compile_hlsl(hzb_debug.vert.hlsl   vs_6_0)
+compile_hlsl(hzb_debug.frag.hlsl   ps_6_0)
+
+# NOTE: mesh.vert.hlsl is gone. A mesh shader pipeline has no vertex stage,
+# so there is nothing for it to be. Delete the file.
 
 add_custom_target(Shaders ALL DEPENDS ${SPV_FILES})
 
@@ -79,6 +104,8 @@ add_custom_target(Shaders ALL DEPENDS ${SPV_FILES})
 set(SOURCES
     src/main.cpp
     src/camera.cpp
+    src/culling.cpp
+    src/depth_pyramid.cpp
     src/model.cpp
     src/renderer.cpp
     src/vk_context.cpp
@@ -90,6 +117,8 @@ set(SOURCES
 
 set(HEADERS
     src/camera.h
+    src/culling.h
+    src/depth_pyramid.h
     src/model.h
     src/renderer.h
     src/vk_common.h
@@ -120,11 +149,13 @@ target_include_directories(VulkanHello PRIVATE
 # of every vkFoo symbol. Vulkan::Headers provides the headers without them.
 #
 # stb and cgltf are absent here on purpose — header-only libraries have no
-# library to link, only an include path.
+# library to link, only an include path. meshoptimizer is NOT header-only and
+# does need linking.
 target_link_libraries(VulkanHello PRIVATE
     Vulkan::Headers
     volk::volk
     GPUOpen::VulkanMemoryAllocator
+    meshoptimizer::meshoptimizer
     glfw
     glm::glm
 )

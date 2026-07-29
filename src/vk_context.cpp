@@ -12,7 +12,14 @@ static const std::vector<const char*> validationLayers = {
 };
 
 static const std::vector<const char*> deviceExtensions = {
-    VK_KHR_SWAPCHAIN_EXTENSION_NAME
+    VK_KHR_SWAPCHAIN_EXTENSION_NAME,
+
+    // Layer 3. Mesh shaders are still an extension rather than core Vulkan,
+    // so unlike everything else in this project they have to be asked for by
+    // name AND enabled as a feature — two separate steps, and forgetting the
+    // second gives you a device that advertises the entry points and rejects
+    // the pipeline.
+    VK_EXT_MESH_SHADER_EXTENSION_NAME
 };
 
 static VKAPI_ATTR VkBool32 VKAPI_CALL debugCallback(
@@ -215,12 +222,32 @@ static bool isDeviceSuitable(VkPhysicalDevice dev, VkSurfaceKHR surface) {
     SwapChainSupportDetails support = querySwapChainSupport(dev, surface);
     if (support.formats.empty() || support.presentModes.empty()) return false;
 
-    // Anisotropic filtering is an OPTIONAL core feature. Practically every
-    // desktop GPU has it, but the spec doesn't guarantee it, so a device
-    // without it is unsuitable now that we ask for it.
-    VkPhysicalDeviceFeatures supportedFeatures{};
-    vkGetPhysicalDeviceFeatures(dev, &supportedFeatures);
-    if (!supportedFeatures.samplerAnisotropy) return false;
+    // GPU-driven rendering needs these three. Every desktop GPU of the last
+    // decade has them, but the spec makes them optional, so they are checked
+    // here rather than assumed.
+    VkPhysicalDeviceMeshShaderFeaturesEXT supportedMesh{};
+    supportedMesh.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT;
+
+    VkPhysicalDeviceVulkan12Features supported12{};
+    supported12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+    supported12.pNext = &supportedMesh;
+
+    VkPhysicalDeviceFeatures2 supported2{};
+    supported2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+    supported2.pNext = &supported12;
+    vkGetPhysicalDeviceFeatures2(dev, &supported2);
+
+    if (!supported2.features.samplerAnisotropy)          return false;
+    if (!supported2.features.multiDrawIndirect)          return false;
+    if (!supported2.features.drawIndirectFirstInstance)  return false;
+    if (!supported12.drawIndirectCount)                  return false;
+
+    // Hard requirement from Layer 3 onward. Ada, Ampere and Turing have it;
+    // Pascal and older, and most integrated parts, do not. A production
+    // renderer would keep the vertex pipeline as a fallback path — this one
+    // deliberately does not, because maintaining two geometry paths would
+    // double the surface area of everything that follows.
+    if (!supportedMesh.meshShader)                       return false;
 
     return true;
 }
@@ -278,6 +305,26 @@ static void pickPhysicalDevice(VulkanContext& ctx) {
         << props.limits.maxSamplerAnisotropy << "x\n";
     std::cout << "  max push constants: "
         << props.limits.maxPushConstantsSize << " bytes\n";
+    std::cout << "  max draw indirect count: "
+        << props.limits.maxDrawIndirectCount << "\n";
+    std::cout << "  max compute workgroup invocations: "
+        << props.limits.maxComputeWorkGroupInvocations << "\n";
+
+    // ---- timestamp query calibration ----
+    ctx.timestampPeriod = props.limits.timestampPeriod;
+
+    uint32_t familyCount = 0;
+    vkGetPhysicalDeviceQueueFamilyProperties(ctx.physicalDevice, &familyCount, nullptr);
+    std::vector<VkQueueFamilyProperties> families(familyCount);
+    vkGetPhysicalDeviceQueueFamilyProperties(ctx.physicalDevice, &familyCount, families.data());
+
+    // timestampValidBits is a QUEUE FAMILY property, not a device one: a
+    // transfer-only queue may support no timestamps at all while the
+    // graphics queue supports 64 bits. Ours all go on the graphics queue.
+    ctx.timestampValidBits = families[ctx.queueIndices.graphicsFamily.value()].timestampValidBits;
+
+    std::cout << "  timestamp period: " << ctx.timestampPeriod << " ns/tick, "
+        << ctx.timestampValidBits << " valid bits\n";
 }
 
 // ---------------------------------------------------------------
@@ -305,14 +352,58 @@ static void createLogicalDevice(VulkanContext& ctx) {
 
     // Optional features stay OFF unless requested here, even when the GPU
     // supports them. Using an unrequested feature is undefined behaviour.
-    VkPhysicalDeviceFeatures deviceFeatures{};
-    deviceFeatures.samplerAnisotropy = VK_TRUE;
+    //
+    // Three of these are new, and all three are required by GPU-driven
+    // rendering:
+    //   multiDrawIndirect         - lets ONE vkCmdDrawIndexedIndirect* call
+    //                               issue many draws. Without it, drawCount
+    //                               must be 1 and the whole approach is dead.
+    //   drawIndirectFirstInstance - lets an indirect command set a non-zero
+    //                               firstInstance. That field is how the
+    //                               vertex shader finds its transform after
+    //                               culling reorders the list.
+    //   drawIndirectCount (1.2)   - the count-from-a-buffer variant. Without
+    //                               it you must pass a CPU-known draw count,
+    //                               which defeats the point.
+    VkPhysicalDeviceFeatures baseFeatures{};
+    baseFeatures.samplerAnisotropy = VK_TRUE;
+    baseFeatures.multiDrawIndirect = VK_TRUE;
+    baseFeatures.drawIndirectFirstInstance = VK_TRUE;
+
+    // Vulkan 1.1+ features live in structs chained through pNext rather than
+    // in the flat VkPhysicalDeviceFeatures struct, which ran out of room.
+    // The pattern: build the chain, point VkPhysicalDeviceFeatures2 at it,
+    // and hand THAT to the device via pNext — leaving pEnabledFeatures null.
+    // Chained after features12. taskShader stays FALSE on purpose: this
+    // renderer culls meshlets in a compute pass and dispatches mesh
+    // workgroups directly, so there is no amplification stage. Enabling a
+    // feature you do not use is not free — some drivers take a slower path
+    // when task shaders are live.
+    VkPhysicalDeviceMeshShaderFeaturesEXT meshFeatures{};
+    meshFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT;
+    meshFeatures.meshShader = VK_TRUE;
+    meshFeatures.taskShader = VK_FALSE;
+
+    VkPhysicalDeviceVulkan12Features features12{};
+    features12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+    features12.drawIndirectCount = VK_TRUE;
+    features12.pNext = &meshFeatures;
+
+    VkPhysicalDeviceFeatures2 features2{};
+    features2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+    features2.features = baseFeatures;
+    features2.pNext = &features12;
 
     VkDeviceCreateInfo createInfo{};
     createInfo.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
     createInfo.queueCreateInfoCount = (uint32_t)queueCreateInfos.size();
     createInfo.pQueueCreateInfos = queueCreateInfos.data();
-    createInfo.pEnabledFeatures = &deviceFeatures;
+
+    // pEnabledFeatures MUST be null when using the pNext chain — passing
+    // both is a validation error, and a confusing one.
+    createInfo.pEnabledFeatures = nullptr;
+    createInfo.pNext = &features2;
+
     createInfo.enabledExtensionCount = (uint32_t)deviceExtensions.size();
     createInfo.ppEnabledExtensionNames = deviceExtensions.data();
 
